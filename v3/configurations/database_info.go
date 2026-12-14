@@ -10,7 +10,10 @@ import (
 
 const defaultPort int = 1521
 
-var generalQuoteRegexp = regexp.MustCompile(`(?i)([a-z0-9_]+\s*=\s*)"([^"]*)"`)
+var (
+	generalQuoteRegexp      = regexp.MustCompile(`(?i)([a-z0-9_]+\s*=\s*)"([^"]*)"`)
+	connectionAddressRegexp = regexp.MustCompile(`(?i)\(\s*ADDRESS\s*=\s*(\(\s*(HOST)\s*=\s*([\w\.\-\:]+)\s*\)\s*|\(\s*(PORT)\s*=\s*([0-9]+)\s*\)\s*|\(\s*(COMMUNITY)\s*=\s*([\w.-]+)\s*\)\s*|\(\s*(PROTOCOL)\s*=\s*(\w+)\s*\)\s*)+\s*\)`)
+)
 
 type DBAPrivilege int
 
@@ -61,35 +64,25 @@ type DatabaseInfo struct {
 }
 
 func ExtractServers(connStr string) (addresses []ServerAddr, err error) {
-	var connectionAddressRegexp *regexp.Regexp
-	connectionAddressRegexp, err = regexp.Compile(`(?i)\(\s*ADDRESS\s*=\s*(\(\s*(HOST)\s*=\s*([\w\.\-\:]+)\s*\)\s*|\(\s*(PORT)\s*=\s*([0-9]+)\s*\)\s*|\(\s*(COMMUNITY)\s*=\s*([\w.-]+)\s*\)\s*|\(\s*(PROTOCOL)\s*=\s*(\w+)\s*\)\s*)+\s*\)`)
-	if err != nil {
-		return nil, err
-	}
-
 	addresses = make([]ServerAddr, 0, 5)
 	matches := connectionAddressRegexp.FindAllStringSubmatch(connStr, -1)
 	for _, match := range matches {
 		server := ServerAddr{
 			Port: 1521,
 		}
-		for x := 2; x < len(match); x++ {
-			if strings.ToUpper(match[x]) == "PROTOCOL" {
-				x++
-				server.Protocol = match[x]
-				continue
-			}
-			if strings.ToUpper(match[x]) == "PORT" {
-				x++
-				server.Port, err = strconv.Atoi(match[x])
+		for x := 2; x+1 < len(match); x += 2 {
+			switch strings.ToUpper(match[x]) {
+			case "PROTOCOL":
+				server.Protocol = match[x+1]
+			case "PORT":
+				server.Port, err = strconv.Atoi(match[x+1])
 				if err != nil {
 					return nil, err
 				}
-				continue
-			}
-			if strings.ToUpper(match[x]) == "HOST" {
-				x++
-				server.Addr = match[x]
+			case "HOST":
+				server.Addr = match[x+1]
+			case "COMMUNITY":
+				// Legacy TNS attribute; accepted in ADDRESS syntax and ignored.
 			}
 		}
 		if len(server.Addr) > 0 {
