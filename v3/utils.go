@@ -18,6 +18,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/sijms/go-ora/v3/lazy_init"
 	oraTypes "github.com/sijms/go-ora/v3/types"
@@ -71,63 +72,167 @@ var (
 // tyDictionary      = reflect.TypeOf((*map[string]interface{})(nil)).Elem()
 )
 
+type sqlLexState uint8
+
+const (
+	sqlStateCode sqlLexState = iota
+	sqlStateSingleQuote
+	sqlStateDoubleQuote
+	sqlStateQQuote
+	sqlStateLineComment
+	sqlStateBlockComment
+)
+
+func isSQLIdentByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') ||
+		(b >= 'A' && b <= 'Z') ||
+		(b >= '0' && b <= '9') ||
+		b == '_' || b == '$' || b == '#' || b >= 0x80
+}
+
+func closingQQuoteDelimiter(open rune) rune {
+	switch open {
+	case '[':
+		return ']'
+	case '{':
+		return '}'
+	case '(':
+		return ')'
+	case '<':
+		return '>'
+	default:
+		return open
+	}
+}
+
+// matchQQuoteStart reports whether text[i:] begins an Oracle alternative-quoted
+// text literal (q'...' or nq'...', case-insensitive) at an identifier boundary.
+// On success it returns the byte offset where the literal body starts and the
+// closing delimiter sequence (<close_delim>').
+func matchQQuoteStart(text string, i int) (bodyStart int, closeSeq string, ok bool) {
+	if i > 0 && isSQLIdentByte(text[i-1]) {
+		return 0, "", false
+	}
+	var prefixLen int
+	switch text[i] {
+	case 'q', 'Q':
+		if i+1 < len(text) && text[i+1] == '\'' {
+			prefixLen = 2
+		}
+	case 'n', 'N':
+		if i+2 < len(text) && (text[i+1] == 'q' || text[i+1] == 'Q') && text[i+2] == '\'' {
+			prefixLen = 3
+		}
+	}
+	if prefixLen == 0 || i+prefixLen >= len(text) {
+		return 0, "", false
+	}
+	delim, delimLen := utf8.DecodeRuneInString(text[i+prefixLen:])
+	if delim == ' ' || delim == '\t' || delim == '\r' || delim == '\n' {
+		return 0, "", false
+	}
+	return i + prefixLen + delimLen, string(closingQQuoteDelimiter(delim)) + "'", true
+}
+
 func refineSqlText(text string) string {
-	index := 0
 	length := len(text)
-	inSingleQuote := false
-	inDoubleQuote := false
-	skip := false
-	lineComment := false
-	textBuffer := make([]byte, 0, len(text))
-	for ; index < length; index++ {
-		ch := text[index]
-		switch ch {
-		case '\\':
-			// bypass next character
-			continue
-		case '/':
-			if !inDoubleQuote && !inSingleQuote {
-				if index+1 < length && text[index+1] == '*' {
-					index += 1
-					skip = true
-				}
-			}
-		case '*':
-			if !inDoubleQuote && !inSingleQuote {
-				if index+1 < length && text[index+1] == '/' {
-					index += 1
-					skip = false
-				}
-			}
-		case '\'':
-			if !skip && !lineComment && !inDoubleQuote {
-				inSingleQuote = !inSingleQuote
-			}
-		case '"':
-			if !skip && !lineComment && !inSingleQuote {
-				inDoubleQuote = !inDoubleQuote
-			}
-		case '-':
-			if !skip {
-				if index+1 < length && text[index+1] == '-' {
-					index += 1
-					lineComment = true
-				}
-			}
-		case '\n':
-			//if lineComment {
-			//	lineComment = false
-			//}
-			if lineComment {
-				lineComment = false
-			} else {
-				textBuffer = append(textBuffer, ch) // oheurtel : keep the line feed character
-			}
-		default:
-			if skip || lineComment || inSingleQuote || inDoubleQuote {
+	textBuffer := make([]byte, 0, length)
+	state := sqlStateCode
+	var qCloseSeq string
+
+	appendSep := func(sep byte) {
+		if len(textBuffer) == 0 {
+			return
+		}
+		prev := textBuffer[len(textBuffer)-1]
+		if prev == '(' || prev == ' ' || prev == '\t' || prev == '\n' || prev == '\r' {
+			return
+		}
+		textBuffer = append(textBuffer, sep)
+	}
+
+	for i := 0; i < length; {
+		switch state {
+		case sqlStateCode:
+			ch := text[i]
+			if ch == '-' && i+1 < length && text[i+1] == '-' {
+				state = sqlStateLineComment
+				i += 2
 				continue
 			}
-			textBuffer = append(textBuffer, text[index])
+			if ch == '/' && i+1 < length && text[i+1] == '*' {
+				state = sqlStateBlockComment
+				i += 2
+				continue
+			}
+			if ch == '\'' {
+				state = sqlStateSingleQuote
+				i++
+				continue
+			}
+			if ch == '"' {
+				state = sqlStateDoubleQuote
+				i++
+				continue
+			}
+			if ch == 'q' || ch == 'Q' || ch == 'n' || ch == 'N' {
+				if bodyStart, closeSeq, ok := matchQQuoteStart(text, i); ok {
+					state = sqlStateQQuote
+					qCloseSeq = closeSeq
+					i = bodyStart
+					continue
+				}
+			}
+			textBuffer = append(textBuffer, ch)
+			i++
+
+		case sqlStateSingleQuote:
+			if text[i] == '\'' {
+				if i+1 < length && text[i+1] == '\'' {
+					i += 2
+					continue
+				}
+				state = sqlStateCode
+				appendSep(' ')
+			}
+			i++
+
+		case sqlStateDoubleQuote:
+			if text[i] == '"' {
+				if i+1 < length && text[i+1] == '"' {
+					i += 2
+					continue
+				}
+				state = sqlStateCode
+				appendSep(' ')
+			}
+			i++
+
+		case sqlStateQQuote:
+			idx := strings.Index(text[i:], qCloseSeq)
+			if idx < 0 {
+				i = length
+				continue
+			}
+			i += idx + len(qCloseSeq)
+			state = sqlStateCode
+			appendSep(' ')
+
+		case sqlStateLineComment:
+			if text[i] == '\n' {
+				state = sqlStateCode
+				appendSep('\n')
+			}
+			i++
+
+		case sqlStateBlockComment:
+			if text[i] == '*' && i+1 < length && text[i+1] == '/' {
+				state = sqlStateCode
+				appendSep(' ')
+				i += 2
+				continue
+			}
+			i++
 		}
 	}
 	return strings.TrimSpace(string(textBuffer))
