@@ -553,6 +553,7 @@ func (session *Session) Connect(ctx context.Context) error {
 	}
 	err = connOption.UpdateSSL(host)
 	if err != nil {
+		session.Disconnect()
 		return err
 	}
 	if connOption.SSL {
@@ -590,9 +591,20 @@ func (session *Session) Connect(ctx context.Context) error {
 	}
 	if redirectPacket, ok := pck.(*RedirectPacket); ok {
 		session.tracer.Print("Redirect")
+		wasSSL := connOption.SSL
 		err = session.Context.connConfig.UpdateDatabaseInfoForRedirect(redirectPacket.redirectAddr, redirectPacket.reconnectData)
 		if err != nil {
+			session.Disconnect()
 			return err
+		}
+		if wasSSL {
+			for _, server := range session.Context.connConfig.Servers {
+				if !strings.EqualFold(server.Protocol, "tcps") &&
+					!(server.Protocol == "" && strings.EqualFold(session.Context.connConfig.Protocol, "tcps")) {
+					session.Disconnect()
+					return fmt.Errorf("refusing to downgrade SSL/TLS session on redirect to protocol %q", server.Protocol)
+				}
+			}
 		}
 		session.Context.connConfig.ResetServerIndex()
 		session.Context.isRedirect = true

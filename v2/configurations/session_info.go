@@ -3,6 +3,7 @@ package configurations
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"net"
 	"strings"
@@ -47,17 +48,20 @@ func (c *customDial) DialContext(ctx context.Context, network, address string) (
 
 func (si *SessionInfo) UpdateSSL(server *ServerAddr) error {
 	if server != nil {
-		if strings.ToLower(server.Protocol) == "tcps" {
+		if strings.EqualFold(server.Protocol, "tcps") {
 			si.SSL = true
 			return nil
-		} else if strings.ToLower(server.Protocol) == "tcp" {
+		} else if strings.EqualFold(server.Protocol, "tcp") {
+			if strings.EqualFold(si.Protocol, "tcps") {
+				return errors.New("refusing to downgrade SSL/TCPS connection to plaintext TCP")
+			}
 			si.SSL = false
 			return nil
 		}
 	}
-	if strings.ToLower(si.Protocol) == "tcp" {
+	if strings.EqualFold(si.Protocol, "tcp") {
 		si.SSL = false
-	} else if strings.ToLower(si.Protocol) == "tcps" {
+	} else if strings.EqualFold(si.Protocol, "tcps") {
 		si.SSL = true
 	} else {
 		return fmt.Errorf("unknown or missing protocol: %s", si.Protocol)
