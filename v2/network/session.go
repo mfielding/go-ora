@@ -340,11 +340,20 @@ func (session *Session) LoadSSLData(certs, keys, certRequests [][]byte) error {
 func (session *Session) negotiate() {
 	connOption := session.Context.connConfig
 	host := connOption.GetActiveServer(false)
+	var hostName string
+	if host != nil {
+		hostName = host.TLSHostName()
+	}
+	serverCertDN := connOption.SSLServerCertDN
+	sni := serverNameForTLS(hostName, serverCertDN)
 
 	if tlsConfig := connOption.TLSConfig; tlsConfig != nil {
 		// clone: TLSConfig is shared by all connections of the connector
 		tlsConfig = tlsConfig.Clone()
-		tlsConfig.ServerName = host.TLSHostName()
+		if tlsConfig.ServerName == "" {
+			tlsConfig.ServerName = sni
+		}
+		installServerCertVerifier(tlsConfig, serverCertDN)
 		sslConn := tls.Client(session.conn, tlsConfig)
 		session.mu.Lock()
 		session.sslConn = sslConn
@@ -359,7 +368,7 @@ func (session *Session) negotiate() {
 		}
 	}
 	config := &tls.Config{
-		ServerName: host.TLSHostName(),
+		ServerName: sni,
 	}
 	if len(session.SSL.tlsCertificates) > 0 {
 		config.Certificates = session.SSL.tlsCertificates
@@ -370,6 +379,7 @@ func (session *Session) negotiate() {
 	if !connOption.SSLVerify {
 		config.InsecureSkipVerify = true
 	}
+	installServerCertVerifier(config, serverCertDN)
 	sslConn := tls.Client(session.conn, config)
 	session.mu.Lock()
 	session.sslConn = sslConn

@@ -56,6 +56,7 @@ type DatabaseInfo struct {
 	DBAPrivilege    DBAPrivilege
 	AuthType        AuthType
 	Wallet          *Wallet
+	SSLServerCertDN string
 	connStr         string
 	Location        string
 }
@@ -98,6 +99,8 @@ func ExtractServers(connStr string) (addresses []ServerAddr, err error) {
 	}
 	return addresses, nil
 }
+
+var sslServerCertDNRegexp = regexp.MustCompile(`(?i)\(\s*SSL_SERVER_CERT_DN\s*=\s*((?:\\[()]|[^)])+)\s*\)`)
 
 func (info *DatabaseInfo) UpdateDatabaseInfo(connStr string) (err error) {
 	connStr = strings.ReplaceAll(connStr, "\r", "")
@@ -147,6 +150,11 @@ func (info *DatabaseInfo) UpdateDatabaseInfo(connStr string) (err error) {
 	match = instanceNameRegexp.FindStringSubmatch(connStr)
 	if len(match) > 1 {
 		info.InstanceName = match[1]
+	}
+
+	info.SSLServerCertDN = ""
+	if match = sslServerCertDNRegexp.FindStringSubmatch(connStr); len(match) > 1 {
+		info.SSLServerCertDN = strings.Trim(strings.TrimSpace(match[1]), "\"")
 	}
 
 	return nil
